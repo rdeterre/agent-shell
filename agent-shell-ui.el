@@ -125,8 +125,9 @@ For existing blocks, the current expansion state is preserved unless overridden.
                                                navigation)
               (setq padding-end (point)))
 
-          ;; Not found or create-new - insert new block
-          (goto-char (point-max))
+          ;; Not found or create-new - insert new block before any
+          ;; pending input area reserved by shell-maker-pending-input-marker.
+          (goto-char (shell-maker--output-insert-position))
           (setq padding-start (point))
           (agent-shell-ui--insert-read-only (agent-shell-ui--required-newlines 2))
           (setq block-start (point))

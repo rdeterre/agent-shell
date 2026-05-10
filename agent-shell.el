@@ -754,6 +754,7 @@ OUTGOING-REQUEST-DECORATOR (passed through to `acp-make-client')."
         (cons :idle-timer nil)
         (cons :active-requests nil)
         (cons :pending-requests nil)
+        (cons :queued-message nil)
         (cons :usage (list (cons :total-tokens 0)
                            (cons :input-tokens 0)
                            (cons :output-tokens 0)
@@ -767,6 +768,15 @@ OUTGOING-REQUEST-DECORATOR (passed through to `acp-make-client')."
 
 (defvar-local agent-shell--state
     (agent-shell--make-state))
+
+(defvar-local agent-shell--pending-prompt-input-start nil
+  "Marker pointing to the start of the user-input area in the pending prompt.
+
+Non-nil while a secondary \\='Claude>\\=' prompt is displayed at the end of
+the buffer (see `agent-shell--insert-pending-prompt').  Points to the
+character immediately after \\='Claude> \\=', i.e. where user keystrokes
+land.  Used by `agent-shell-submit-or-queue' to capture typed text and
+by the turn-complete handler to harvest any unsubmitted input.")
 
 (defvar-local agent-shell--transcript-file nil
   "Path to the shell's transcript file.")
@@ -1306,7 +1316,9 @@ If DELETE is non-nil, delete the text between START and END."
   "C-c C-m" #'agent-shell-set-session-mode
   "C-c C-v" #'agent-shell-set-session-model
   "C-c C-o" #'agent-shell-other-buffer
-  "<remap> <yank>" #'agent-shell-yank-dwim)
+  "C-c C-k" #'agent-shell-cancel-queued-message
+  "<remap> <yank>" #'agent-shell-yank-dwim
+  "<remap> <comint-send-input>" #'agent-shell-submit-or-queue)
 
 (shell-maker-define-major-mode (agent-shell--make-shell-maker-config) agent-shell-mode-map)
 
@@ -2872,6 +2884,34 @@ variable (see makunbound)"))
        :shell-buffer shell-buffer
        :event 'turn-complete
        :on-event #'agent-shell--refresh-session-title)
+      ;; Send any queued message once the agent finishes its current turn.
+      (agent-shell-subscribe-to
+       :shell-buffer shell-buffer
+       :event 'turn-complete
+       :on-event (lambda (_event)
+                   (with-current-buffer shell-buffer
+                     ;; If the user typed in the pending prompt but never
+                     ;; pressed RET, harvest the text now before removing it.
+                     (unless (map-elt agent-shell--state :queued-message)
+                       (when-let ((pending-text (agent-shell--pending-prompt-input)))
+                         (map-put! agent-shell--state :queued-message pending-text)))
+                     (agent-shell--remove-pending-prompt))
+                   (when-let ((queued (map-elt agent-shell--state :queued-message)))
+                     (map-put! agent-shell--state :queued-message nil)
+                     (agent-shell--insert-to-shell-buffer
+                      :text queued
+                      :submit t
+                      :shell-buffer shell-buffer))))
+      ;; Discard queued message and clean up pending prompt on agent error.
+      (agent-shell-subscribe-to
+       :shell-buffer shell-buffer
+       :event 'error
+       :on-event (lambda (_event)
+                   (with-current-buffer shell-buffer
+                     (agent-shell--remove-pending-prompt))
+                   (when (map-elt agent-shell--state :queued-message)
+                     (map-put! agent-shell--state :queued-message nil)
+                     (message "Queued message discarded (agent error)"))))
       ;; Subscribe to session selection events (needed regardless of focus).
       (when (eq agent-shell-session-strategy 'prompt)
         (agent-shell-subscribe-to
@@ -5870,6 +5910,122 @@ Returns non-nil if a permission button was found, nil otherwise."
     (goto-char found)
     found))
 
+;;; Queued messages
+
+(defun agent-shell--insert-pending-prompt ()
+  "Append a writable secondary prompt to the shell buffer.
+
+Inserts \\n followed by the shell\\='s configured prompt string (e.g.
+\\='Claude> \\=') with `comint-highlight-prompt\\=' face and `read-only t\\=',
+then leaves the area after the prompt fully writable.  This gives the
+user a place to compose the next message while the agent is still
+processing the current one.
+
+Sets `shell-maker-pending-input-marker' (with insertion-type t) to the
+start of the inserted \\='\\n...prompt\\=' text so that streaming output is
+routed before it, and sets `agent-shell--pending-prompt-input-start'
+(with insertion-type nil) to just after the prompt so that
+`agent-shell-submit-or-queue' knows where user input begins.
+
+Safe to call only when `shell-maker-busy' is non-nil; does nothing if
+the marker is already set (guards against double insertion)."
+  (when (and (shell-maker-busy) (not shell-maker-pending-input-marker))
+    (let* ((inhibit-read-only t)
+           (prompt (shell-maker-prompt shell-maker--config))
+           (prompt-region-start (point-max)))
+      (save-excursion
+        (goto-char (point-max))
+        (let ((insert-start (point)))
+          (insert "\n" prompt)
+          (with-silent-modifications
+            (add-text-properties insert-start (point)
+                                 `(read-only t
+                                   front-sticky (read-only)
+                                   rear-nonsticky (read-only font-lock-face)
+                                   font-lock-face comint-highlight-prompt)))))
+      ;; Marker at start of "\nPrompt>" — advances past streamed output so
+      ;; the pending region stays at the bottom.
+      (setq shell-maker-pending-input-marker (make-marker))
+      (set-marker shell-maker-pending-input-marker prompt-region-start)
+      (set-marker-insertion-type shell-maker-pending-input-marker t)
+      ;; Marker at start of user input area (after "Prompt>") — stays put
+      ;; so buffer-substring captures exactly what the user typed.
+      (setq agent-shell--pending-prompt-input-start (make-marker))
+      (set-marker agent-shell--pending-prompt-input-start (point-max))
+      (set-marker-insertion-type agent-shell--pending-prompt-input-start nil))))
+
+(defun agent-shell--remove-pending-prompt ()
+  "Remove the pending secondary prompt and its input area from the buffer.
+
+Deletes all text from `shell-maker-pending-input-marker' to `point-max'
+(i.e. the inserted \\='\\nClaude> \\=' and anything the user typed after it),
+then releases both markers.  Safe to call when no pending prompt exists."
+  (when shell-maker-pending-input-marker
+    (let ((inhibit-read-only t))
+      (delete-region (marker-position shell-maker-pending-input-marker)
+                     (point-max)))
+    (set-marker shell-maker-pending-input-marker nil)
+    (setq shell-maker-pending-input-marker nil))
+  (when agent-shell--pending-prompt-input-start
+    (set-marker agent-shell--pending-prompt-input-start nil)
+    (setq agent-shell--pending-prompt-input-start nil)))
+
+(defun agent-shell--pending-prompt-input ()
+  "Return trimmed text typed in the pending prompt area, or nil if empty.
+
+Only meaningful while `agent-shell--pending-prompt-input-start' is set."
+  (when agent-shell--pending-prompt-input-start
+    (let ((text (string-trim
+                 (buffer-substring-no-properties
+                  (marker-position agent-shell--pending-prompt-input-start)
+                  (point-max)))))
+      (unless (string-empty-p text) text))))
+
+(defun agent-shell-submit-or-queue ()
+  "Submit input to the agent, or queue it to send after the current turn finishes.
+
+When the agent is idle, behaves exactly like `shell-maker-submit'.
+When the agent is busy, captures the typed input, clears the input
+area, and schedules the text to be sent automatically once the agent
+completes its current turn.  Use `agent-shell-cancel-queued-message'
+to cancel a pending queued message."
+  (interactive)
+  (unless (derived-mode-p 'agent-shell-mode)
+    (user-error "Not in a shell"))
+  (if (not (shell-maker-busy))
+      (progn
+        (shell-maker-submit)
+        ;; Show a writable secondary prompt so the user can compose the
+        ;; next message while the agent is processing this one.
+        (agent-shell--insert-pending-prompt))
+    ;; Agent is busy: capture whatever the user typed in the pending
+    ;; prompt area (preferred) or after the process mark (fallback).
+    (let* ((start (or (and agent-shell--pending-prompt-input-start
+                           (marker-position agent-shell--pending-prompt-input-start))
+                      (let ((proc (get-buffer-process (current-buffer))))
+                        (or (marker-position comint-accum-marker)
+                            (process-mark proc)))))
+           (input (string-trim (buffer-substring start (point-max)))))
+      (if (string-empty-p input)
+          (message "Nothing to queue")
+        (map-put! agent-shell--state :queued-message input)
+        (let ((inhibit-read-only t))
+          (delete-region start (point-max)))
+        (message "Queued (C-c C-k to cancel)")))))
+
+(defun agent-shell-cancel-queued-message ()
+  "Cancel the message queued to send after the agent finishes.
+
+See `agent-shell-submit-or-queue'."
+  (interactive)
+  (unless (derived-mode-p 'agent-shell-mode)
+    (user-error "Not in a shell"))
+  (if (map-elt agent-shell--state :queued-message)
+      (progn
+        (map-put! agent-shell--state :queued-message nil)
+        (message "Queued message cancelled"))
+    (message "No message queued")))
+
 ;;; Region
 
 (cl-defun agent-shell--insert-to-shell-buffer (&key shell-buffer text submit no-focus)
@@ -5906,7 +6062,12 @@ Returns an alist with insertion details or nil otherwise:
                (insert-end nil))
           (with-current-buffer shell-buffer
             (when (shell-maker-busy)
-              (user-error "Busy, try later"))
+              (if submit
+                  (progn
+                    (map-put! agent-shell--state :queued-message text)
+                    (message "Queued (C-c C-k to cancel)")
+                    (cl-return-from agent-shell--insert-to-shell-buffer nil))
+                (user-error "Busy, try later")))
             (save-excursion
               (save-restriction
                 (goto-char insert-start)
@@ -5919,7 +6080,8 @@ Returns an alist with insertion details or nil otherwise:
                       (markdown-overlays-render-images nil))
                   (markdown-overlays-put))))
             (when submit
-              (shell-maker-submit)))
+              (shell-maker-submit)
+              (agent-shell--insert-pending-prompt)))
           `((:buffer . ,shell-buffer)
             (:start . ,insert-start)
             (:end . ,insert-end)))
