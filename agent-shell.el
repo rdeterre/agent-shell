@@ -714,6 +714,11 @@ the session and returns the appropriate endpoint:
   :type '(repeat (choice (alist :key-type symbol :value-type sexp) function))
   :group 'agent-shell)
 
+(defface agent-shell-pending-prompt
+  '((t :inherit comint-highlight-prompt :slant italic))
+  "Face for the secondary prompt shown while the agent is busy."
+  :group 'agent-shell)
+
 (cl-defun agent-shell--make-state (&key agent-config buffer client-maker needs-authentication authenticate-request-maker heartbeat outgoing-request-decorator)
   "Construct shell agent state with AGENT-CONFIG and BUFFER.
 
@@ -3177,12 +3182,13 @@ insert the character instead."
     (error "Not in a shell"))
   ;; Check if at prompt and inserting a character
   ;; (Ignore special keys like TAB/Shift-TAB).
-  (if (and (not (shell-maker-busy))
-           (shell-maker-point-at-last-prompt-p)
-           (integerp last-command-event)
+  (if (and (integerp last-command-event)
            (> (length (this-command-keys-vector)) 0)
            ;; Ensure invoked using a key binding.
-           (eq (key-binding (this-command-keys-vector)) this-command))
+           (eq (key-binding (this-command-keys-vector)) this-command)
+           (or (and (not (shell-maker-busy))
+                    (shell-maker-point-at-last-prompt-p))
+               (agent-shell--point-in-pending-input-p)))
       ;; At prompt, insert character.
       (self-insert-command 1)
     ;; Otherwise navigate.
@@ -3214,12 +3220,13 @@ insert the character instead."
     (error "Not in a shell"))
   ;; Check if at prompt and inserting a character
   ;; (Ignore special keys like TAB/Shift-TAB).
-  (if (and (not (shell-maker-busy))
-           (shell-maker-point-at-last-prompt-p)
-           (integerp last-command-event)
+  (if (and (integerp last-command-event)
            (> (length (this-command-keys-vector)) 0)
            ;; Ensure invoked using a key binding.
-           (eq (key-binding (this-command-keys-vector)) this-command))
+           (eq (key-binding (this-command-keys-vector)) this-command)
+           (or (and (not (shell-maker-busy))
+                    (shell-maker-point-at-last-prompt-p))
+               (agent-shell--point-in-pending-input-p)))
       ;; At prompt, insert character.
       (self-insert-command 1)
     ;; Otherwise navigate.
@@ -5942,7 +5949,7 @@ the marker is already set (guards against double insertion)."
                                  `(read-only t
                                    front-sticky (read-only)
                                    rear-nonsticky (read-only font-lock-face)
-                                   font-lock-face comint-highlight-prompt)))))
+                                   font-lock-face agent-shell-pending-prompt)))))
       ;; Marker at start of "\nPrompt>" — advances past streamed output so
       ;; the pending region stays at the bottom.
       (setq shell-maker-pending-input-marker (make-marker))
@@ -5980,6 +5987,11 @@ Only meaningful while `agent-shell--pending-prompt-input-start' is set."
                   (marker-position agent-shell--pending-prompt-input-start)
                   (point-max)))))
       (unless (string-empty-p text) text))))
+
+(defun agent-shell--point-in-pending-input-p ()
+  "Return non-nil if point is in the pending prompt input area."
+  (and agent-shell--pending-prompt-input-start
+       (>= (point) (marker-position agent-shell--pending-prompt-input-start))))
 
 (defun agent-shell-submit-or-queue ()
   "Submit input to the agent, or queue it to send after the current turn finishes.
